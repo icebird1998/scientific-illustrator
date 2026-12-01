@@ -1,4 +1,7 @@
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import { createInterface } from "node:readline";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +20,7 @@ const servers = [
     file: "plugins/scientific-illustrator/scripts/powerpoint-server.mjs",
     tools: ["powerpoint_status", "powerpoint_officejs_status", "powerpoint_set_backend", "powerpoint_set_focus_policy", "powerpoint_refresh", "powerpoint_get_capabilities", "powerpoint_add_table", "powerpoint_add_chart", "powerpoint_audit_figure", "powerpoint_save"],
     call: { name: "powerpoint_officejs_status", arguments: { wait_for_connection_ms: 0 } },
+    check: (response) => assert.equal(response.backend, "officejs-context-sync"),
   },
 ];
 
@@ -63,7 +67,7 @@ async function testServer(server) {
     if (missing.length) throw new Error(`${server.file} is missing tools: ${missing.join(", ")}`);
     if (server.call) {
       if (responses.get(3)?.error || responses.get(3)?.result?.isError) throw new Error(`${server.file} probe call failed: ${JSON.stringify(responses.get(3))}`);
-      if (responses.get(3)?.result?.structuredContent?.backend !== "officejs-context-sync") throw new Error(`${server.file} returned an unexpected Office.js bridge status.`);
+      server.check?.(responses.get(3)?.result?.structuredContent);
     }
     console.log(`${server.file}: ${tools.length} tools; required parity tools present`);
   } finally {
@@ -72,5 +76,24 @@ async function testServer(server) {
   }
 }
 
-for (const server of servers) await testServer(server);
+const fixtureFolder = await mkdtemp(path.join(os.tmpdir(), "scientific-illustrator-wrapped-"));
+const fixture = path.join(fixtureFolder, "wrapped.drawio");
+try {
+  await writeFile(fixture, `<mxfile><diagram id="p" name="Wrapped"><mxGraphModel><root>
+  <mxCell id="0"/><mxCell id="1" parent="0"/>
+  <object id="group" scientificIllustratorType="chart" chartType="line">
+    <mxCell parent="1" vertex="1"><mxGeometry x="30" y="30" width="600" height="240" as="geometry"/></mxCell>
+  </object>
+  <UserObject id="data" label="三月: 8.60%">
+    <mxCell vertex="1" parent="group"><mxGeometry x="20" y="10" width="160" height="22" as="geometry"/></mxCell>
+  </UserObject>
+  </root></mxGraphModel></diagram></mxfile>`, "utf8");
+  const fileServer = servers.find(({ file }) => file.endsWith("/scripts/server.mjs"));
+  fileServer.call = { name: "drawio_validate", arguments: { input_path: fixture } };
+  fileServer.check = (result) => assert.equal(result.valid, true, JSON.stringify(result.errors));
+  for (const server of servers) await testServer(server);
+} finally {
+  await unlink(fixture).catch((error) => { if (error.code !== "ENOENT") throw error; });
+  await rmdir(fixtureFolder);
+}
 console.log("MCP smoke tests passed.");

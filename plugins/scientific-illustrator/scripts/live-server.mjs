@@ -7,6 +7,8 @@ import path from "node:path";
 import os from "node:os";
 import net from "node:net";
 import { drawioInstallHint, resolveDrawioExecutable } from "./drawio-path.mjs";
+import { buildChartPlan } from "./chart-plan.mjs";
+import { browserChartBinding, chartDataRole } from "./chart-binding.mjs";
 
 const SERVER_NAME = "drawio-live";
 const SERVER_VERSION = "1.5.4";
@@ -304,6 +306,9 @@ const tools = [
         category_axis_title: { type: "string" },
         value_axis_title: { type: "string" },
         show_legend: { type: "boolean", default: true },
+        data_labels: { type: "string", enum: ["none", "side_list"], default: "none", description: "Optional editable category/value list for a single-series line chart; requires show_legend=false and sufficient canvas space." },
+        data_label_suffix: { type: "string", maxLength: 8, description: "Optional literal suffix for values in the side list, such as %." },
+        data_label_values: { type: "array", maxItems: 1000, items: { type: "string" }, description: "Optional original numeric text for side_list, one per category and numerically equal to the plotted values. Put units in data_label_suffix." },
         palette: { type: "array", minItems: 1, maxItems: 20, items: { type: "string" } },
         pause_after_ms: { type: "integer", minimum: 0, maximum: 10000 },
       },
@@ -773,7 +778,7 @@ async function graphEval(body) {
 async function liveStatus() {
   await ensureConnected();
   await recoverGraphReference().catch(() => false);
-  return evaluate(`(() => {
+  const status = await evaluate(`(() => {
     const foundUi = (() => {
       for (const key of ['ui', 'editorUi', 'app']) { try { if (window[key]?.editor?.graph) return window[key]; } catch {} }
       for (const key of Object.keys(window)) { try { if (window[key]?.editor?.graph?.getModel) return window[key]; } catch {} }
@@ -783,8 +788,12 @@ async function liveStatus() {
     const base = { title: document.title, url: location.href, viewport: { width: innerWidth, height: innerHeight }, graph_ready: !!graph, control_scope: 'draw.io graph API only' };
     if (!graph) return base;
     const parent = graph.getDefaultParent();
-    return { ...base, zoom_percent: Math.round(graph.view.scale * 100), vertices: graph.getChildVertices(parent).length, edges: graph.getChildEdges(parent).length };
+    const linkedCharts = Object.values(graph.getModel().cells || {}).some(
+      (cell) => cell.value?.hasAttribute?.('scientificIllustratorChartData') === true);
+    return { ...base, zoom_percent: Math.round(graph.view.scale * 100), vertices: graph.getChildVertices(parent).length, edges: graph.getChildEdges(parent).length, linked_charts_present: linkedCharts };
   })()`);
+  if (status.linked_charts_present) await graphEval(`${browserChartBinding} return true;`);
+  return status;
 }
 
 async function captureScreenshot() {
@@ -1314,106 +1323,16 @@ async function updateTableLayout(args) {
   return value;
 }
 
-function buildChartPlan(args) {
-  const categories = args.categories.map((value) => String(value));
-  const series = args.series.map((item) => ({ name: String(item.name), values: item.values.map(Number) }));
-  for (const item of series) {
-    if (item.values.length !== categories.length) throw new Error(`Chart series '${item.name}' has ${item.values.length} values but there are ${categories.length} categories.`);
-    if (item.values.some((value) => !Number.isFinite(value))) throw new Error(`Chart series '${item.name}' contains a non-finite value.`);
-  }
-  const palette = args.palette?.length ? args.palette : ["#4E79A7", "#E15759", "#59A14F", "#F28E2B", "#B07AA1", "#76B7B2", "#EDC948"];
-  const titleHeight = args.title ? 32 : 8;
-  const legendWidth = args.show_legend === false ? 10 : Math.min(140, Math.max(90, args.width * 0.2));
-  const margins = { left: 62, right: legendWidth, top: titleHeight + 12, bottom: 58 };
-  const plot = { x: margins.left, y: margins.top, width: Math.max(80, args.width - margins.left - margins.right), height: Math.max(60, args.height - margins.top - margins.bottom) };
-  const values = series.flatMap((item) => item.values);
-  let minimum = Math.min(0, ...values);
-  let maximum = Math.max(0, ...values);
-  if (minimum === maximum) maximum = minimum + 1;
-  const range = maximum - minimum;
-  const yFor = (value) => plot.y + ((maximum - value) / range) * plot.height;
-  const xFor = (value, minX, maxX) => plot.x + ((value - minX) / (maxX - minX || 1)) * plot.width;
-  const vertices = [];
-  const edges = [];
-  const textStyle = "text;strokeColor=none;fillColor=none;whiteSpace=wrap;html=1;align=center;verticalAlign=middle;fontColor=#1F2937;fontSize=11;";
-  const addVertex = (id, label, x, y, width, height, style) => vertices.push({ id, label, x, y, width, height, style });
-  const addLineRect = (id, x, y, width, height, color = "#D1D5DB") => addVertex(id, "", x, y, Math.max(0.8, width), Math.max(0.8, height), `rounded=0;fillColor=${color};strokeColor=none;`);
-
-  if (args.title) addVertex(`${args.id}-title`, args.title, 0, 0, args.width, titleHeight, `${textStyle}fontSize=16;fontStyle=1;`);
-  for (let tick = 0; tick <= 4; tick += 1) {
-    const value = minimum + (range * tick) / 4;
-    const y = yFor(value);
-    addLineRect(`${args.id}-grid-${tick}`, plot.x, y, plot.width, 1, tick === 0 && minimum === 0 ? "#4B5563" : "#D1D5DB");
-    addVertex(`${args.id}-value-label-${tick}`, Number(value.toPrecision(4)).toString(), 0, y - 9, plot.x - 8, 18, `${textStyle}align=right;`);
-  }
-  addLineRect(`${args.id}-y-axis`, plot.x, plot.y, 1.2, plot.height, "#374151");
-  addLineRect(`${args.id}-x-axis`, plot.x, yFor(0), plot.width, 1.2, "#374151");
-
-  if (args.chart_type === "column_clustered") {
-    const clusterWidth = plot.width / categories.length;
-    const barWidth = Math.max(2, (clusterWidth * 0.72) / series.length);
-    categories.forEach((category, categoryIndex) => {
-      addVertex(`${args.id}-category-${categoryIndex + 1}`, category, plot.x + categoryIndex * clusterWidth, plot.y + plot.height + 7, clusterWidth, 28, textStyle);
-      series.forEach((item, seriesIndex) => {
-        const value = item.values[categoryIndex];
-        const base = yFor(0);
-        const valueY = yFor(value);
-        const x = plot.x + categoryIndex * clusterWidth + clusterWidth * 0.14 + seriesIndex * barWidth;
-        addVertex(`${args.id}-s${seriesIndex + 1}-p${categoryIndex + 1}`, "", x, Math.min(base, valueY), barWidth * 0.9, Math.max(1, Math.abs(base - valueY)), `rounded=0;fillColor=${palette[seriesIndex % palette.length]};strokeColor=${palette[seriesIndex % palette.length]};`);
-      });
-    });
-  } else if (args.chart_type === "bar_clustered") {
-    const clusterHeight = plot.height / categories.length;
-    const barHeight = Math.max(2, (clusterHeight * 0.72) / series.length);
-    const xValue = (value) => plot.x + ((value - minimum) / range) * plot.width;
-    categories.forEach((category, categoryIndex) => {
-      addVertex(`${args.id}-category-${categoryIndex + 1}`, category, 0, plot.y + categoryIndex * clusterHeight, plot.x - 8, clusterHeight, `${textStyle}align=right;`);
-      series.forEach((item, seriesIndex) => {
-        const value = item.values[categoryIndex];
-        const base = xValue(0);
-        const valueX = xValue(value);
-        const y = plot.y + categoryIndex * clusterHeight + clusterHeight * 0.14 + seriesIndex * barHeight;
-        addVertex(`${args.id}-s${seriesIndex + 1}-p${categoryIndex + 1}`, "", Math.min(base, valueX), y, Math.max(1, Math.abs(base - valueX)), barHeight * 0.9, `rounded=0;fillColor=${palette[seriesIndex % palette.length]};strokeColor=${palette[seriesIndex % palette.length]};`);
-      });
-    });
-  } else {
-    const numericCategories = categories.map(Number);
-    const scatter = args.chart_type === "scatter" && numericCategories.every(Number.isFinite);
-    const minX = scatter ? Math.min(...numericCategories) : 0;
-    const maxX = scatter ? Math.max(...numericCategories) : Math.max(1, categories.length - 1);
-    categories.forEach((category, categoryIndex) => {
-      const pointX = scatter ? xFor(numericCategories[categoryIndex], minX, maxX) : plot.x + (categories.length === 1 ? plot.width / 2 : (categoryIndex / (categories.length - 1)) * plot.width);
-      addVertex(`${args.id}-category-${categoryIndex + 1}`, category, pointX - 30, plot.y + plot.height + 7, 60, 24, textStyle);
-    });
-    series.forEach((item, seriesIndex) => {
-      item.values.forEach((value, categoryIndex) => {
-        const pointX = scatter ? xFor(numericCategories[categoryIndex], minX, maxX) : plot.x + (categories.length === 1 ? plot.width / 2 : (categoryIndex / (categories.length - 1)) * plot.width);
-        const pointY = yFor(value);
-        const pointId = `${args.id}-s${seriesIndex + 1}-p${categoryIndex + 1}`;
-        addVertex(pointId, "", pointX - 4, pointY - 4, 8, 8, `ellipse;fillColor=${palette[seriesIndex % palette.length]};strokeColor=${palette[seriesIndex % palette.length]};`);
-        if (args.chart_type === "line" && categoryIndex > 0) {
-          edges.push({ id: `${args.id}-s${seriesIndex + 1}-line-${categoryIndex}`, source: `${args.id}-s${seriesIndex + 1}-p${categoryIndex}`, target: pointId, style: `edgeStyle=none;rounded=0;html=1;endArrow=none;startArrow=none;strokeWidth=2;strokeColor=${palette[seriesIndex % palette.length]};` });
-        }
-      });
-    });
-  }
-
-  if (args.show_legend !== false) {
-    series.forEach((item, seriesIndex) => {
-      const y = plot.y + seriesIndex * 24;
-      addVertex(`${args.id}-legend-swatch-${seriesIndex + 1}`, "", plot.x + plot.width + 18, y + 6, 12, 12, `rounded=0;fillColor=${palette[seriesIndex % palette.length]};strokeColor=${palette[seriesIndex % palette.length]};`);
-      addVertex(`${args.id}-legend-label-${seriesIndex + 1}`, item.name, plot.x + plot.width + 34, y, legendWidth - 40, 24, `${textStyle}align=left;`);
-    });
-  }
-  if (args.category_axis_title) addVertex(`${args.id}-category-axis-title`, args.category_axis_title, plot.x, args.height - 24, plot.width, 20, `${textStyle}fontStyle=1;`);
-  if (args.value_axis_title) addVertex(`${args.id}-value-axis-title`, args.value_axis_title, -26, plot.y + plot.height / 2 - 12, plot.height, 24, `${textStyle}fontStyle=1;rotation=270;`);
-  return { vertices, edges, plot, minimum, maximum };
-}
 
 async function addChart(args) {
   const plan = buildChartPlan(args);
-  const payload = JSON.stringify({ ...args, plan });
+  const linked = args.data_labels === "side_list";
+  const vertices = linked ? plan.vertices.map((item) => ({ ...item, role: chartDataRole(item.id, args.id) }))
+    : plan.vertices;
+  const payload = JSON.stringify({ ...args, plan: { ...plan, vertices } });
+  const chartData = linked ? JSON.stringify(JSON.stringify(args)) : null;
   const value = await graphEval(`
+    ${linked ? browserChartBinding : ""}
     const a = ${payload};
     const model = graph.getModel();
     if (model.getCell(a.id)) throw new Error('Cell id already exists: ' + a.id);
@@ -1423,13 +1342,22 @@ async function addChart(args) {
     metadata.setAttribute('label', '');
     metadata.setAttribute('scientificIllustratorType', 'chart');
     metadata.setAttribute('chartType', a.chart_type);
+    ${linked ? `metadata.setAttribute('scientificIllustratorChartData', ${chartData});` : ""}
     const group = new mxCell(metadata, new mxGeometry(Number(a.x), Number(a.y), Number(a.width), Number(a.height)), 'group;container=1;collapsible=0;recursiveResize=0;');
     group.setId(a.id);
     group.setVertex(true);
     model.beginUpdate();
     try {
       model.add(parent, group);
-      for (const item of a.plan.vertices) graph.insertVertex(group, item.id, item.label || '', Number(item.x), Number(item.y), Number(item.width), Number(item.height), item.style);
+      for (const item of a.plan.vertices) {
+        let label = item.label || '';
+        if (item.role) {
+          label = doc.createElement('object');
+          label.setAttribute('label', item.label || '');
+          label.setAttribute('scientificIllustratorChartRole', item.role);
+        }
+        graph.insertVertex(group, item.id, label, Number(item.x), Number(item.y), Number(item.width), Number(item.height), item.style);
+      }
       for (const item of a.plan.edges) {
         const source = model.getCell(item.source);
         const target = model.getCell(item.target);
@@ -1438,7 +1366,7 @@ async function addChart(args) {
     } finally { model.endUpdate(); }
     graph.setSelectionCell(group);
     graph.scrollCellToVisible(group);
-    return { id: group.id, type: 'chart', chart_type: a.chart_type, editable_elements: a.plan.vertices.length + a.plan.edges.length, series_count: a.series.length, category_count: a.categories.length, geometry: group.geometry };
+    return { id: group.id, type: 'chart', chart_type: a.chart_type, editable_elements: a.plan.vertices.length + a.plan.edges.length, series_count: a.series.length, category_count: a.categories.length, data_bound_side_list: ${linked}, geometry: group.geometry };
   `);
   await sleep(args.pause_after_ms ?? live.stepDelayMs);
   return value;
@@ -1665,6 +1593,7 @@ async function distributeCells(args) {
 async function updateCell(args) {
   const payload = JSON.stringify(args);
   const value = await graphEval(`
+    ${args.label === undefined ? "" : browserChartBinding}
     const a = ${payload};
     const model = graph.getModel();
     const cell = model.getCell(a.id);
@@ -1934,12 +1863,20 @@ async function auditFigure(args = {}) {
       const crossValues = items.map((item) => verticalSeries ? item.bounds.x : item.bounds.y);
       const crossSpread = Math.max(...crossValues) - Math.min(...crossValues);
       if (crossSpread > Number(a.alignment_tolerance)) addFinding('repeated-series-misalignment', 'hard', items.map((item) => item.cell.id), "Repeated series '" + key + "' has cross-axis spread " + Math.round(crossSpread * 100) / 100 + ', above the alignment tolerance.', 'Use drawio_live_align_cells on the repeated objects, preserving the planned outer bounds.', 'Cross-axis edges are equal within the alignment tolerance.');
-      const ordered = items.sort((first, second) => verticalSeries ? first.bounds.y - second.bounds.y : first.bounds.x - second.bounds.x);
+      // A line chart category is centered on its data point. Different text
+      // widths should not be read as different distances between tick centers.
+      const centerSpaced = !verticalSeries && items.every(({ cell }) =>
+        cell.parent?.value?.getAttribute?.('chartType') === 'line' &&
+        cell.id.startsWith(cell.parent.id + '-category-'));
+      const spacingAnchor = (item) => verticalSeries ? item.bounds.y :
+        item.bounds.x + (centerSpaced ? item.bounds.width / 2 : 0);
+      const ordered = items.sort((first, second) => spacingAnchor(first) - spacingAnchor(second));
       const gaps = [];
       for (let index = 1; index < ordered.length; index += 1) {
         const previous = ordered[index - 1].bounds;
         const current = ordered[index].bounds;
-        gaps.push(verticalSeries ? current.y - (previous.y + previous.height) : current.x - (previous.x + previous.width));
+        gaps.push(centerSpaced ? current.x + current.width / 2 - previous.x - previous.width / 2
+          : verticalSeries ? current.y - (previous.y + previous.height) : current.x - (previous.x + previous.width));
       }
       if (gaps.length >= 2) {
         const spread = Math.max(...gaps) - Math.min(...gaps);
@@ -2109,6 +2046,8 @@ async function handleTool(name, args = {}) {
           geometry: cell.geometry ? { x: cell.geometry.x, y: cell.geometry.y, width: cell.geometry.width, height: cell.geometry.height, relative: cell.geometry.relative, points: cell.geometry.points?.map((p) => ({ x: p.x, y: p.y })) } : null,
           style: cell.style || '',
           semantic_type: cell.value?.getAttribute?.('scientificIllustratorType') || '',
+          chart_data_role: cell.value?.getAttribute?.('scientificIllustratorChartRole') || '',
+          chart_data_linked: cell.value?.hasAttribute?.('scientificIllustratorChartData') === true,
           raster_reason: cell.value?.getAttribute?.('scientificIllustratorRasterReason') || '',
           source_is_tightly_cropped: cell.value?.getAttribute?.('scientificIllustratorSourceTightlyCropped') || '',
           atomic_raster_unit: cell.value?.getAttribute?.('scientificIllustratorAtomicRasterUnit') || '',

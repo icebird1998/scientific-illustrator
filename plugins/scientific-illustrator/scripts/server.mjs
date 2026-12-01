@@ -538,15 +538,19 @@ function inspectXml(xml) {
       pages.push(currentPage);
       if (!currentPage.id) errors.push("Every <diagram> needs a non-empty id attribute.");
     } else if (name === "mxCell" && currentPage) {
-      const wrapperAttrs = stack.toReversed().find((x) => x.name === "object")?.attrs || {};
+      const wrapper = stack.at(-1);
+      const wrapperAttrs = wrapper?.name === "object" || wrapper?.name === "UserObject" ? wrapper.attrs : {};
       const metadata = { ...wrapperAttrs, ...attrs };
+      if (attrs.id && wrapperAttrs.id && attrs.id !== wrapperAttrs.id) {
+        errors.push(`Page '${currentPage.name || currentPage.id}' has conflicting wrapped cell ids.`);
+      }
       const cell = {
-        id: attrs.id,
-        value: decodeXml(attrs.value || ""),
+        id: decodeXml(attrs.id ?? wrapperAttrs.id),
+        value: decodeXml(attrs.value ?? wrapperAttrs.label ?? ""),
         style: attrs.style || "",
-        parent: attrs.parent,
-        source: attrs.source,
-        target: attrs.target,
+        parent: attrs.parent === undefined ? undefined : decodeXml(attrs.parent),
+        source: attrs.source === undefined ? undefined : decodeXml(attrs.source),
+        target: attrs.target === undefined ? undefined : decodeXml(attrs.target),
         vertex: attrs.vertex === "1",
         edge: attrs.edge === "1",
         geometry: null,
