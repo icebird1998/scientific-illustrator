@@ -37,6 +37,14 @@ Use file utilities only to validate, inspect, or export an already saved live sn
 | Structure review | `drawio_live_audit_figure` plus `drawio_live_inspect` |
 | Renderer review | `drawio_live_screenshot` |
 
+For a single-series line chart that needs exact values, `drawio_live_add_chart` can use `data_labels="side_list"` with `show_legend=false` and an optional literal `data_label_suffix`. This adds editable category/value text to a reserved side column. Use a chart at least 480 units wide with at least 22 units per category beneath the heading. Use the default `data_labels="none"` when a side list is unnecessary.
+
+Pass `data_label_values` to retain the reference's original decimal precision and sign glyph in the list. For a point plotted as `8.6`, use the string `"8.60"` and supply `"%"` in `data_label_suffix` for the displayed value `8.60%`. Supply one string per category. The drawing tool checks that each string represents the plotted value. Check the strings against the reference before calling the tool.
+
+In a linked side list, edit a row's number directly in the live draw.io editor or via `drawio_live_update_cell`. The chart recalculates point positions, ticks and zero baseline from the saved numerical data. A valid edit is part of the same undo action. Reconnect to the saved diagram with the Scientific Illustrator live tools to enable editing after reopening. This applies to linked charts created by this version of the tool.
+
+With a side list, a narrow line chart can show fewer labels on the category axis while retaining every category and value in the list. When every label must appear along the axis, give the chart more width. A line chart without a side list reports insufficient width if the category labels cannot fit.
+
 Use editable cells or editable composites for every reconstructable semantic object. Never substitute a panel screenshot.
 
 Never invent a shape name. Unknown or unloaded shape/stencil names are rejected to prevent draw.io silently displaying a generic rectangle. If the required object is not listed by `drawio_live_get_capabilities`, construct it from editable primitives; use an atomic image only when the smallest remaining semantic region is genuinely irreducible.
